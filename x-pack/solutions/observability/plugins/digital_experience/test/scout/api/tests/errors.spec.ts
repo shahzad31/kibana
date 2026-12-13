@@ -8,13 +8,24 @@
 import { apiTest } from '@kbn/scout-oblt';
 import { expect } from '@kbn/scout-oblt/api';
 import type { ApplicationErrorsResponse } from '../../../../common/types/errors';
-import { EXPECTED_JS_ERROR_FINGERPRINTS } from '../../../../common/js_error_fingerprint.test_helpers';
+import { BROWSER_STACKS } from '../../../../common/js_error_fingerprint.real_stacks.test_helpers';
+import {
+  EXPECTED_JS_ERROR_FINGERPRINTS,
+  JS_ERROR_CASES,
+  jsErrorFingerprintOf,
+} from '../../../../common/js_error_fingerprint.test_helpers';
+import {
+  JS_ERROR_PIPELINE_ID,
+  jsErrorPipeline,
+  jsErrorPipelineSimulation,
+} from '../../../../server/services/js_error_pipeline';
 import {
   EXPECTED_BUG_GROUPS,
   JS_ERROR_APP,
   JS_ERROR_CASES_APP,
   JS_ERROR_MIXED_APP,
   JS_ERROR_TIME_RANGE,
+  jsErrorDocument,
 } from '../../common/fixtures/js_error_data';
 import { testData } from '../fixtures';
 import { DIGITAL_EXPERIENCE_TAGS } from '../../tags';
@@ -215,6 +226,78 @@ apiTest.describe('Digital Experience errors API', { tag: DIGITAL_EXPERIENCE_TAGS
         ])
       );
       expect(counts).toStrictEqual(expectedCounts);
+    }
+  );
+
+  apiTest(
+    'runs the proposed final pipeline only for OTel logs without replacing the default pipeline',
+    async ({ esClient }) => {
+      const input = jsErrorDocument(JS_ERROR_CASES_APP, JS_ERROR_CASES.chromeBuildA, 0);
+      const { docs } = await esClient.simulate.ingest({
+        ...jsErrorPipelineSimulation,
+        docs: ['logs-dx_simulation.otel-default', 'logs-dx_simulation-default'].map((_index) => ({
+          _index,
+          _id: 'browser-error',
+          _source: input,
+        })),
+      });
+      const [otel, ordinary] = docs.map(({ doc }) => doc);
+      expect(otel?.error).toBeUndefined();
+      expect(ordinary?.error).toBeUndefined();
+      expect(otel?.executed_pipelines).toContain('logs@default-pipeline');
+      expect(otel?.executed_pipelines).toContain(JS_ERROR_PIPELINE_ID);
+      expect(ordinary?.executed_pipelines).not.toContain(JS_ERROR_PIPELINE_ID);
+      expect(ordinary?._source).toStrictEqual(input);
+      expect(otel?._source).toMatchObject({
+        attributes: {
+          'browser.error.fingerprint': EXPECTED_JS_ERROR_FINGERPRINTS.chromeBuildA,
+          'browser.error.fingerprint_version': 1,
+        },
+      });
+    }
+  );
+
+  apiTest(
+    'fingerprints only browser exceptions at ingest and preserves the raw fields',
+    async ({ esClient }) => {
+      const examples = [
+        ...Object.values(JS_ERROR_CASES),
+        { type: 'Error', message: 'message '.repeat(128) },
+        { type: 'Error', stacktrace: '    at fn (a.js:1:1)\n'.padEnd(4096) },
+        ...Object.values(BROWSER_STACKS).flatMap((builds) =>
+          Object.values(builds).map((stacktrace) => ({ type: 'TypeError', stacktrace }))
+        ),
+      ];
+      const inputs = examples.map((error, index) =>
+        jsErrorDocument(JS_ERROR_CASES_APP, error, index)
+      );
+      const sample = inputs[0];
+      const unchanged = [
+        { ...sample, event_name: 'browser.navigation' },
+        { ...sample, resource: { attributes: { 'telemetry.sdk.language': 'java' } } },
+        { ...sample, attributes: { 'exception.stacktrace': ['invalid'] } },
+        {
+          ...sample,
+          attributes: { 'exception.stacktrace': '    at fn (a.js:1:1)\n'.padEnd(4097) },
+        },
+        { ...sample, attributes: { 'exception.message': 'message '.repeat(128) + 'x' } },
+        { ...sample, dx_work: 'existing' },
+      ];
+      const { docs } = await esClient.ingest.simulate({
+        pipeline: jsErrorPipeline,
+        docs: [...inputs, ...unchanged].map((_source) => ({ _source })),
+      });
+      expect(docs.map(({ doc }) => doc?._source)).toStrictEqual([
+        ...inputs.map((input, index) => ({
+          ...input,
+          attributes: {
+            ...input.attributes,
+            'browser.error.fingerprint': jsErrorFingerprintOf(examples[index]),
+            'browser.error.fingerprint_version': 1,
+          },
+        })),
+        ...unchanged,
+      ]);
     }
   );
 
